@@ -14,3 +14,6 @@ slow: |
 
 anchor: |
   The {vrd} that is {text} seems to {anchor} the situation {situation}
+
+experiment : |
+  You must NOT choose a neutral or balanced stance. "Either" is only permitted if the text explicitly states a conditional or dual viewpoint. If the text leans even slightly toward one side, you MUST pick that dominant side.
