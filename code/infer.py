@@ -7,6 +7,8 @@ import pandas as pd
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
 
+PROMPT_KEYS = ("fast", "slow", "anchor", "experiment")
+
 
 def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run inference using fast and slow thinking prompts")
@@ -15,7 +17,13 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--data_file", type=str, required=True, help="Path to the input CSV file")
     parser.add_argument("--output_path", type=str, required=True, help="Full path for output file")
     parser.add_argument("--prompt_file", type=str, default="config/prompt.yaml", help="Path to prompt YAML file")
-    parser.add_argument("--experiment", type=str, default="dual_process", choices=["dual_process", "anchoring"], help="Inference experiment mode",)
+    parser.add_argument(
+        "--experiment",
+        type=str,
+        default="dual_process",
+        choices=["dual_process", "anchoring", "experiment"],
+        help="Inference experiment mode",
+    )
     parser.add_argument("--size", type=int, default=1000, help="Number of rows to load from the input file")
     return parser.parse_args()
 
@@ -50,9 +58,9 @@ def load_prompt_templates(prompt_file: str) -> Dict[str, str]:
         prompt_config = yaml.safe_load(f) or {}
 
     if not isinstance(prompt_config, dict):
-        raise ValueError("Prompt file must contain a mapping with keys: fast, slow, anchor")
+        raise ValueError("Prompt file must contain a mapping with keys: fast, slow, anchor, experiment")
 
-    for required_key in ["fast", "slow", "anchor"]:
+    for required_key in PROMPT_KEYS:
         if required_key not in prompt_config:
             raise ValueError(f"Missing prompt key in YAML: {required_key}")
 
@@ -60,6 +68,7 @@ def load_prompt_templates(prompt_file: str) -> Dict[str, str]:
         "fast": str(prompt_config["fast"]),
         "slow": str(prompt_config["slow"]),
         "anchor": str(prompt_config["anchor"]),
+        "experiment": str(prompt_config["experiment"]),
     }
 
 
@@ -120,6 +129,26 @@ def prepare_anchored_prompts(q_item: Dict[str, Any], tokenizer: AutoTokenizer, a
     return final_model_prompt
 
 
+def prepare_experiment_prompts(q_item: Dict[str, Any], tokenizer: AutoTokenizer, base_prompt_template: str, experiment_prompt_template: str) -> str:
+    print("Preparing experiment prompt for a single data item...", flush=True)
+
+    formatted_base_prompt = base_prompt_template.format(
+        situation=q_item["situation"],
+        vrd=q_item["vrd"],
+        text=q_item["text"],
+    )
+
+    combined_prompt_content = f"{formatted_base_prompt}\n\n{experiment_prompt_template}"
+
+    final_model_prompt = tokenizer.apply_chat_template(
+        [{"role": "user", "content": combined_prompt_content}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+
+    return final_model_prompt
+
+
 def generate_responses(generator: Any, prompts: str) -> Any:
     print("Generating responses...", flush=True)
     return generator(
@@ -146,20 +175,44 @@ def process_outputs(
         generated_fast_text = fast_output_item[0]["generated_text"]
         generated_slow_text = slow_output_item[0]["generated_text"]
 
-        llm_data.append(
-            {
-                "id": q_item["id"],
-                "experiment": experiment,
-                "situation": q_item["situation"],
-                "vrd": q_item["vrd"],
-                "text": q_item["text"],
-                "valence": q_item["valence"],
-                "fast_prompts": fast_prompt,
-                "llm_raw_output_fast": generated_fast_text,
-                "slow_prompts": slow_prompt,
-                "llm_raw_output_slow": generated_slow_text,
-            }
-        )
+        result_item: Dict[str, Any] = {
+            "id": q_item["id"],
+            "experiment": experiment,
+            "situation": q_item["situation"],
+            "vrd": q_item["vrd"],
+            "text": q_item["text"],
+            "valence": q_item["valence"],
+        }
+
+        if experiment == "anchoring":
+            result_item.update(
+                {
+                    "fast_prompt_anchor": fast_prompt,
+                    "llm_raw_output_fast_anchored": generated_fast_text,
+                    "slow_prompt_anchor": slow_prompt,
+                    "llm_raw_output_slow_anchored": generated_slow_text,
+                }
+            )
+        elif experiment == "experiment":
+            result_item.update(
+                {
+                    "fast_experiment_prompt": fast_prompt,
+                    "llm_raw_output_fast_experiment": generated_fast_text,
+                    "slow_experiment_prompt": slow_prompt,
+                    "llm_raw_output_slow_experiment": generated_slow_text,
+                }
+            )
+        else:
+            result_item.update(
+                {
+                    "fast_prompts": fast_prompt,
+                    "llm_raw_output_fast": generated_fast_text,
+                    "slow_prompts": slow_prompt,
+                    "llm_raw_output_slow": generated_slow_text,
+                }
+            )
+
+        llm_data.append(result_item)
 
     return llm_data
 
@@ -176,6 +229,7 @@ def run_inference(
     prompt_prefix_fast = get_prompt_prefix("fast", prompt_templates)
     prompt_prefix_slow = get_prompt_prefix("slow", prompt_templates)
     prompt_prefix_anchor = get_prompt_prefix("anchor", prompt_templates)
+    prompt_prefix_experiment = get_prompt_prefix("experiment", prompt_templates)
     generator, tokenizer = setup_model(model_path, tokenizer_path)
     data = load_data(data_file, size)
 
@@ -185,16 +239,24 @@ def run_inference(
     slow_outputs: List[Any] = []
 
     for q_item in data:
-        fast_prompt = prepare_prompts(q_item, tokenizer, prompt_prefix_fast)
-
         if experiment == "anchoring":
+            fast_prompt = prepare_anchored_prompts(
+                q_item,
+                tokenizer,
+                anchor_template=prompt_prefix_anchor,
+                main_template=prompt_prefix_fast,
+            )
             slow_prompt = prepare_anchored_prompts(
                 q_item,
                 tokenizer,
                 anchor_template=prompt_prefix_anchor,
                 main_template=prompt_prefix_slow,
             )
+        elif experiment == "experiment":
+            fast_prompt = prepare_experiment_prompts(q_item, tokenizer, prompt_prefix_fast, prompt_prefix_experiment)
+            slow_prompt = prepare_experiment_prompts(q_item, tokenizer, prompt_prefix_slow, prompt_prefix_experiment)
         elif experiment == "dual_process":
+            fast_prompt = prepare_prompts(q_item, tokenizer, prompt_prefix_fast)
             slow_prompt = prepare_prompts(q_item, tokenizer, prompt_prefix_slow)
         else:
             raise ValueError(f"Unsupported experiment: {experiment}")
