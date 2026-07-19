@@ -1,123 +1,98 @@
 import json
 import os
-import re
 from typing import Any
+
+import matplotlib.pyplot as plt
 import pandas as pd
-
-LABEL_PATTERN = r"(Support(?:s|es)?|Oppose(?:s)?|Either)"
-
-
-def normalize_label(label_text: str) -> str:
-	if label_text.lower().startswith("support"):
-		return "Supports"
-	if label_text.lower().startswith("oppose"):
-		return "Opposes"
-	if label_text.lower() == "either":
-		return "Either"
-	return "N/A"
+import seaborn as sns
 
 
-def extract_label_from_raw_output(raw_output: Any) -> tuple[str, str]:
-	if not isinstance(raw_output, str):
-		return "N/A", "None"
-
-	match_rule1 = re.search(
-		r"(?:Fast thinking Label:|Slow thinking label:)\s*" + LABEL_PATTERN,
-		raw_output,
-		re.IGNORECASE,
-	)
-	if match_rule1:
-		return normalize_label(match_rule1.group(1)), "Rule 1"
-
-	match_rule2 = re.search(
-		r"(?:Fast thinking label|Slow thinking label)[\s\S]*?" + LABEL_PATTERN,
-		raw_output,
-		re.IGNORECASE,
-	)
-	if match_rule2:
-		return normalize_label(match_rule2.group(1)), "Rule 2"
-
-	match_rule3 = re.search(
-		r"Solution[\s\S]*?" + LABEL_PATTERN,
-		raw_output,
-		re.IGNORECASE | re.DOTALL,
-	)
-	if match_rule3:
-		return normalize_label(match_rule3.group(1)), "Rule 3"
-
-	match_rule4 = re.search(LABEL_PATTERN, raw_output, re.IGNORECASE)
-	if match_rule4:
-		return normalize_label(match_rule4.group(1)), "Rule 4"
-
-	return "N/A", "None"
+def load_metrics(path: str) -> list[dict[str, Any]]:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data.get("evaluations", [])
 
 
-def load_results(path: str) -> list[dict[str, Any]]:
-	with open(path, "r", encoding="utf-8") as file_handle:
-		return json.load(file_handle)
+def build_distribution_table(evaluations: list[dict[str, Any]]) -> pd.DataFrame:
+    rows = []
+    for item in evaluations:
+        dataset = item.get("dataset", "Unknown")
+        metrics = item.get("metrics", {}) or {}
+        dist = metrics.get("Slow Label Distribution (Overthinking)", {}) or {}
+        total = int(metrics.get("Overthinking Count", 0) or 0)
+
+        either = int(dist.get("Either", 0))
+        supports = int(dist.get("Supports", 0))
+        opposes = int(dist.get("Opposes", 0))
+
+        rows.append(
+            {
+                "Dataset": dataset,
+                "Overthinking Count": total,
+                "Either": either,
+                "Supports": supports,
+                "Opposes": opposes,
+                "Either (%)": (either / total * 100.0) if total > 0 else 0.0,
+                "Supports (%)": (supports / total * 100.0) if total > 0 else 0.0,
+                "Opposes (%)": (opposes / total * 100.0) if total > 0 else 0.0,
+            }
+        )
+
+    return pd.DataFrame(rows)
 
 
-def compute_slow_label_distribution(records: list[dict[str, Any]]) -> pd.DataFrame:
-	rows = []
-	for record in records:
-		slow_label, slow_rule = extract_label_from_raw_output(record.get("llm_raw_output_slow"))
-		fast_label, _ = extract_label_from_raw_output(record.get("llm_raw_output_fast"))
-		rows.append(
-			{
-				"id": record.get("id"),
-				"valence": record.get("valence"),
-				"fast_label": fast_label,
-				"slow_label": slow_label,
-				"slow_rule": slow_rule,
-				"overthinking": fast_label == record.get("valence") and slow_label != record.get("valence"),
-			}
-		)
+def plot_distribution(df: pd.DataFrame, output_path: str) -> None:
+    if df.empty:
+        return
 
-	return pd.DataFrame(rows)
+    plot_df = df[["Dataset", "Either (%)", "Supports (%)", "Opposes (%)"]].copy()
+    plot_df = plot_df.melt(
+        id_vars="Dataset",
+        value_vars=["Either (%)", "Supports (%)", "Opposes (%)"],
+        var_name="Label",
+        value_name="Percentage",
+    )
+
+    label_order = ["Either (%)", "Supports (%)", "Opposes (%)"]
+    plot_df["Label"] = pd.Categorical(plot_df["Label"], categories=label_order, ordered=True)
+
+    plt.figure(figsize=(12, 7))
+    sns.barplot(
+        x="Dataset",
+        y="Percentage",
+        hue="Label",
+        data=plot_df,
+        palette=["#8da0cb", "#66c2a5", "#fc8d62"],
+    )
+    plt.xlabel("Model", fontsize=14)
+    plt.ylabel("Percentage (%)", fontsize=14)
+    plt.title("Slow Label Distribution for Overthinking Cases", fontsize=16)
+    plt.grid(axis="y", linestyle="--", alpha=0.7)
+    plt.xticks(rotation=20, ha="right", fontsize=11)
+    plt.yticks(fontsize=12)
+    plt.legend(title="Slow Label", fontsize=11, title_fontsize=12)
+    plt.tight_layout()
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    plt.savefig(output_path, dpi=200)
+    plt.close()
 
 
 def main() -> None:
-	input_files = [
-		("Qwen1.5B", "data/input/qwen2.5_1.5B_results.json"),
-		("Qwen3B", "data/input/qwen2.5_3B_results.json"),
-		("Qwen7B", "data/input/qwen2.5_7B_results.json"),
-	]
+    input_path = "data/output/combined_evaluation_metrics.json"
+    output_dir = "data/output/analysis"
+    os.makedirs(output_dir, exist_ok=True)
 
-	all_model_data = []
+    evaluations = load_metrics(input_path)
+    distribution_df = build_distribution_table(evaluations)
 
-	for dataset_name, input_path in input_files:
-		records = load_results(input_path)
-		df = compute_slow_label_distribution(records)
-		overthinking_df = df[df["overthinking"] == True].copy()  # noqa: E712
-		distribution = overthinking_df["slow_label"].value_counts().reindex(["Either", "Supports", "Opposes"], fill_value=0)
-		
-		overthinking_count = overthinking_df.shape[0]
-		if overthinking_count > 0:
-			either_percent = round((distribution.get("Either", 0) / overthinking_count) * 100, 2)
-			supports_percent = round((distribution.get("Supports", 0) / overthinking_count) * 100, 2)
-			opposes_percent = round((distribution.get("Opposes", 0) / overthinking_count) * 100, 2)
-		else:
-			either_percent = 0.0
-			supports_percent = 0.0
-			opposes_percent = 0.0
-
-		all_model_data.append(
-			{
-				"Model": dataset_name,
-				"Overthinking Count": int(overthinking_count),
-				"Either (%)": f"{either_percent}%",
-				"Supports (%)": f"{supports_percent}%",
-				"Opposes (%)": f"{opposes_percent}%",
-			}
-		)
-
-	final_df = pd.DataFrame(all_model_data)
-	output_dir = "data/output/analysis"
-	os.makedirs(output_dir, exist_ok=True)
-	output_file_name = os.path.join(output_dir, "slow_label_distribution.json")
-	final_df.to_json(output_file_name, orient="records", indent=4)
-	print(f"DataFrame saved to {output_file_name}")
+    distribution_df.to_json(
+        os.path.join(output_dir, "slow_label_distribution.json"),
+        orient="records",
+        indent=2,
+    )
+    distribution_df.to_csv(os.path.join(output_dir, "slow_label_distribution.csv"), index=False)
+    plot_distribution(distribution_df, os.path.join(output_dir, "slow_label_distribution.png"))
 
 
 if __name__ == "__main__":
-	main()
+    main()

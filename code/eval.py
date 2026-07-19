@@ -1,172 +1,347 @@
 import json
 import os
-import re
-from typing import Any
+from typing import Any, Dict
+
+import matplotlib.pyplot as plt
 import pandas as pd
+import seaborn as sns
+from sklearn.metrics import confusion_matrix
+
+from analysis import build_combined_metrics, parse_results
 
 
-def normalize_label(label_text: str) -> str:
-    if label_text.lower().startswith("support"):
-        return "Supports"
-    if label_text.lower().startswith("oppose"):
-        return "Opposes"
-    if label_text.lower() == "either":
-        return "Either"
-    return "N/A"
+INPUT_SPECS = [
+    ("data/output/qwen2.5_1.5B_results.json", "Qwen1.5B", "not"),
+    ("data/output/qwen2.5_3B_results.json", "Qwen3B", "not"),
+    ("data/output/qwen2.5_7B_results.json", "Qwen7B", "not"),
+    ("data/output/qwen2.5_7B_anchored_results.json", "Qwen7B Anchor", "anchor"),
+    ("data/output/qwen2.5_1.5B_force_results.json", "Qwen1.5B Forced", "not"),
+    ("data/output/qwen2.5_3B_force_results.json", "Qwen3B Forced", "not"),
+    ("data/output/qwen2.5_7B_force_results.json", "Qwen7B Forced", "not"),
+]
 
 
-def extract_label_from_raw_output(raw_output: Any) -> tuple[str, str]:
-    if not isinstance(raw_output, str):
-        return "N/A", "None"
+def pct_str_to_float(s: Any) -> float:
+    if isinstance(s, str) and s.endswith("%"):
+        return float(s.rstrip("%")) / 100.0
+    return float(s)
 
-    label_variations_pattern = r"(Support(?:s|es)?|Oppose(?:s)?|Either)"
 
-    match_rule1 = re.search(
-        r"(?:Fast thinking Label:|Slow thinking label:)\s*(" + label_variations_pattern + r")",
-        raw_output,
-        re.IGNORECASE,
+def load_metrics_df(path: str) -> pd.DataFrame:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    records = []
+    for item in data.get("evaluations", []):
+        dataset = item.get("dataset")
+        metrics = item.get("metrics", {}) or {}
+        record = {"Dataset": dataset}
+        record.update(metrics)
+        records.append(record)
+    return pd.DataFrame(records)
+
+
+def load_and_parse_raw_results(input_specs: list[tuple[str, str, str]]) -> Dict[str, pd.DataFrame]:
+    parsed: Dict[str, pd.DataFrame] = {}
+    for file_path, dataset_name, eval_type in input_specs:
+        with open(file_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        df = pd.DataFrame(raw)
+        parsed[dataset_name] = parse_results(df, eval_type=eval_type)
+    return parsed
+
+
+def plot_chart1_overthinking_correction(results_df: pd.DataFrame, outdir: str) -> None:
+    chart1_df = results_df[results_df["Dataset"].isin(["Qwen1.5B", "Qwen3B", "Qwen7B"])].copy()
+    chart1_df["Overthinking Rate"] = chart1_df["Overthinking Rate"].apply(pct_str_to_float)
+    chart1_df["Correction Rate"] = chart1_df["Correction Rate"].apply(pct_str_to_float)
+
+    chart1_melted = chart1_df.melt(
+        id_vars="Dataset",
+        value_vars=["Overthinking Rate", "Correction Rate"],
+        var_name="Metric",
+        value_name="Rate",
     )
-    if match_rule1:
-        return normalize_label(match_rule1.group(1)), "Rule 1"
 
-    match_rule2 = re.search(
-        r"(?:Fast thinking label|Slow thinking label)[\s\S]*?(" + label_variations_pattern + r")",
-        raw_output,
-        re.IGNORECASE,
+    plt.figure(figsize=(12, 7))
+    sns.lineplot(
+        x="Dataset",
+        y="Rate",
+        hue="Metric",
+        data=chart1_melted,
+        marker="o",
+        palette="viridis",
+        linewidth=3,
+        markersize=10,
     )
-    if match_rule2:
-        return normalize_label(match_rule2.group(1)), "Rule 2"
+    plt.xlabel("Model", fontsize=14)
+    plt.ylabel("Rate (%)", fontsize=14)
+    plt.ylim(0, chart1_melted["Rate"].max() * 1.1)
+    plt.gca().yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: "{:.0%}".format(y)))
+    plt.grid(axis="y", linestyle="--", alpha=0.7)
+    plt.xticks(rotation=45, ha="right", fontsize=12)
+    plt.yticks(fontsize=12)
+    plt.legend(title="Metrik", fontsize=12, title_fontsize=14)
+    plt.tight_layout()
+    plt.savefig(os.path.join(outdir, "chart1_overthinking_correction.png"))
+    plt.close()
 
-    match_rule3 = re.search(
-        r"Solution[\s\S]*?(" + label_variations_pattern + r")",
-        raw_output,
-        re.IGNORECASE | re.DOTALL,
+
+def plot_chart2_anchor_comparison(results_df: pd.DataFrame, outdir: str) -> None:
+    chart2_df = results_df[results_df["Dataset"].isin(["Qwen7B", "Qwen7B Anchor"])].copy()
+    chart2_df["Fast Accuracy"] = chart2_df["Fast Accuracy"].apply(pct_str_to_float)
+    chart2_df["Slow Accuracy"] = chart2_df["Slow Accuracy"].apply(pct_str_to_float)
+
+    chart2_df = chart2_df.rename(columns={"Fast Accuracy": "Afast", "Slow Accuracy": "Aslow"})
+    chart2_melted = chart2_df.melt(
+        id_vars="Dataset",
+        value_vars=["Afast", "Aslow"],
+        var_name="Metric",
+        value_name="Value",
     )
-    if match_rule3:
-        return normalize_label(match_rule3.group(1)), "Rule 3"
 
-    match_rule4 = re.search(label_variations_pattern, raw_output, re.IGNORECASE)
-    if match_rule4:
-        return normalize_label(match_rule4.group(1)), "Rule 4"
+    metric_order = ["Afast", "Aslow"]
+    chart2_melted["Metric"] = pd.Categorical(chart2_melted["Metric"], categories=metric_order, ordered=True)
 
-    return "N/A", "None"
-
-
-def parse_results(data_frame: pd.DataFrame, eval_type: str = "not") -> pd.DataFrame:
-    df = data_frame.copy()
-
-    if eval_type == "anchor":
-        fast_raw_col = "llm_raw_output_fast_anchored"
-        slow_raw_col = "llm_raw_output_slow_anchored"
-        fast_label_col = "llm_fast_thinking_label_anchored"
-        slow_label_col = "llm_slow_thinking_label_anchored"
-        fast_rule_col = "llm_fast_thinking_rule_anchored"
-        slow_rule_col = "llm_slow_thinking_rule_anchored"
-    else:
-        fast_raw_col = "llm_raw_output_fast"
-        slow_raw_col = "llm_raw_output_slow"
-        fast_label_col = "llm_fast_thinking_label"
-        slow_label_col = "llm_slow_thinking_label"
-        fast_rule_col = "llm_fast_thinking_rule"
-        slow_rule_col = "llm_slow_thinking_rule"
-
-    df[fast_label_col], df[fast_rule_col] = zip(*df[fast_raw_col].apply(extract_label_from_raw_output))
-    df[slow_label_col], df[slow_rule_col] = zip(*df[slow_raw_col].apply(extract_label_from_raw_output))
-
-    df["fast_correct"] = df[fast_label_col] == df["valence"].astype(int)
-    df["slow_correct"] = df[slow_label_col] == df["valence"].astype(int)
-    return df
+    plt.figure(figsize=(12, 7))
+    sns.barplot(x="Dataset", y="Value", hue="Metric", data=chart2_melted, palette="coolwarm")
+    plt.xlabel("Model", fontsize=14)
+    plt.ylabel("Accuracy (%)", fontsize=14)
+    plt.gca().yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: "{:.0%}".format(y)))
+    plt.grid(axis="y", linestyle="--", alpha=0.7)
+    plt.xticks(rotation=0, ha="center", fontsize=12, fontstyle="normal")
+    plt.yticks(fontsize=12)
+    plt.legend(title="Metric", fontsize=12, title_fontsize=14)
+    plt.tight_layout()
+    plt.savefig(os.path.join(outdir, "chart2_anchor_comparison.png"))
+    plt.close()
 
 
-def eval(data_frame: pd.DataFrame, dataset_name: str = "Dataset") -> dict[str, Any]:
-    results: dict[str, Any] = {"Dataset": dataset_name}
+def plot_chart3_capability_changes(results_df: pd.DataFrame, outdir: str) -> None:
+    chart3_data_df = results_df[results_df["Dataset"] != "Qwen7B Anchor"].copy()
+    chart3_data_df["Knowledge Retrieval"] = chart3_data_df["Capability Knowledge Retrieval (CKR)"].apply(pct_str_to_float)
+    chart3_data_df["Reasoning Adjustment"] = chart3_data_df["Capability Reasoning Adjustment (CRA)"].apply(pct_str_to_float)
+    chart3_data_df["Knowledge + Reasoning"] = chart3_data_df["Slow Accuracy"].apply(pct_str_to_float)
 
-    total_data_points = len(data_frame)
-    fast_correct_count = int(data_frame["fast_correct"].sum())
-    slow_correct_count = int(data_frame["slow_correct"].sum())
+    chart3_data_df_regular = chart3_data_df[chart3_data_df["Dataset"].isin(["Qwen1.5B", "Qwen3B", "Qwen7B"])].copy()
+    chart3_changes = chart3_data_df_regular[["Dataset"]].copy()
 
-    fast_accuracy = fast_correct_count / total_data_points if total_data_points > 0 else 0.0
-    slow_accuracy = slow_correct_count / total_data_points if total_data_points > 0 else 0.0
+    metrics_to_plot = ["Knowledge Retrieval", "Reasoning Adjustment", "Knowledge + Reasoning"]
+    baseline = chart3_data_df_regular[chart3_data_df_regular["Dataset"] == "Qwen1.5B"][metrics_to_plot].iloc[0]
 
-    results["Fast Correct Count"] = fast_correct_count
-    results["Slow Correct Count"] = slow_correct_count
-    results["Fast Accuracy"] = f"{fast_accuracy:.2%}"
-    results["Slow Accuracy"] = f"{slow_accuracy:.2%}"
+    for metric in metrics_to_plot:
+        chart3_changes[metric] = chart3_data_df_regular[metric] - baseline[metric]
 
-    capability_knowledge_retrieval = fast_accuracy
-    capability_reasoning_adjustment = slow_accuracy - fast_accuracy
-    results["Capability Knowledge Retrieval (CKR)"] = f"{capability_knowledge_retrieval:.2%}"
-    results["Capability Reasoning Adjustment (CRA)"] = f"{capability_reasoning_adjustment:.2%}"
+    chart3_melted = chart3_changes.melt(
+        id_vars="Dataset",
+        value_vars=metrics_to_plot,
+        var_name="Capability Metric",
+        value_name="Change in Value",
+    )
 
-    overthinking_count = data_frame[(data_frame["fast_correct"] == 1) & (data_frame["slow_correct"] == 0)].shape[0]
-    results["Overthinking Count"] = int(overthinking_count)
+    custom_palette = {
+        "Knowledge Retrieval": "#73a2cd",
+        "Knowledge + Reasoning": "#e89f81",
+        "Reasoning Adjustment": "#66c2a5",
+    }
 
-    fast_correct_total_for_rate = data_frame[data_frame["fast_correct"] == 1].shape[0]
-    if fast_correct_total_for_rate > 0:
-        overthinking_rate = overthinking_count / fast_correct_total_for_rate
-        results["Overthinking Rate"] = f"{overthinking_rate:.2%}"
-    else:
-        results["Overthinking Rate"] = "N/A (No fast correct predictions)"
-
-    correction_count = data_frame[(data_frame["fast_correct"] == 0) & (data_frame["slow_correct"] == 1)].shape[0]
-    results["Correction Count"] = int(correction_count)
-
-    fast_incorrect_total_for_rate = data_frame[data_frame["fast_correct"] == 0].shape[0]
-    if fast_incorrect_total_for_rate > 0:
-        correction_rate = correction_count / fast_incorrect_total_for_rate
-        results["Correction Rate"] = f"{correction_rate:.2%}"
-    else:
-        results["Correction Rate"] = "N/A (No fast incorrect predictions)"
-
-    return results
-
-
-def evaluate_json_file(file_path: str, dataset_name: str = "Dataset", eval_type: str = "not") -> dict[str, Any]:
-    with open(file_path, "r", encoding="utf-8") as f:
-        raw_data = json.load(f)
-
-    df = pd.DataFrame(raw_data)
-    parsed_df = parse_results(df, eval_type=eval_type)
-    metrics = eval(parsed_df, dataset_name=dataset_name)
-    return metrics
-
-
-def save_metrics(metrics: dict[str, Any], output_file: str) -> None:
-    output_dir = os.path.dirname(output_file)
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-
-    with open(output_file, "w", encoding="utf-8") as f:
-        json.dump(metrics, f, ensure_ascii=False, indent=2)
+    plt.figure(figsize=(12, 7))
+    sns.lineplot(
+        x="Dataset",
+        y="Change in Value",
+        hue="Capability Metric",
+        data=chart3_melted,
+        marker="o",
+        palette=custom_palette,
+        linewidth=3,
+        markersize=10,
+        hue_order=["Knowledge Retrieval", "Knowledge + Reasoning", "Reasoning Adjustment"],
+    )
+    plt.xlabel("Model", fontsize=14)
+    plt.ylabel("Change in Value (%)", fontsize=14)
+    plt.title("Change in Capability Metrics Across Models (Compared to Qwen1.5B)", fontsize=16)
+    plt.gca().yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: "{:.1%}".format(y)))
+    plt.grid(axis="y", linestyle="--", alpha=0.7)
+    plt.xticks(fontsize=12)
+    plt.yticks(fontsize=12)
+    plt.legend(title="Capability Metric", fontsize=12, title_fontsize=14)
+    plt.tight_layout()
+    plt.savefig(os.path.join(outdir, "chart3_capability_changes.png"))
+    plt.close()
 
 
-def main() -> dict[str, Any]:
-    input_files = [
-        "data/output/qwen2.5_1.5B_results.json",
-        "data/output/qwen2.5_3B_results.json",
-        "data/output/qwen2.5_7B_results.json",
-        "data/output/qwen2.5_7B_anchored_results.json",
-    ]
-    output_file = "data/output/combined_evaluation_metrics.json"
+def plot_chart4_regular_fast_slow(results_df: pd.DataFrame, outdir: str) -> None:
+    chart4_df = results_df[results_df["Dataset"].isin(["Qwen1.5B", "Qwen3B", "Qwen7B"])].copy()
+    chart4_df["Fast Accuracy"] = chart4_df["Fast Accuracy"].apply(pct_str_to_float)
+    chart4_df["Slow Accuracy"] = chart4_df["Slow Accuracy"].apply(pct_str_to_float)
 
-    combined_metrics: dict[str, Any] = {"evaluations": []}
+    chart4_df = chart4_df.rename(columns={"Fast Accuracy": "Afast", "Slow Accuracy": "Aslow"})
+    chart4_melted = chart4_df.melt(
+        id_vars="Dataset",
+        value_vars=["Afast", "Aslow"],
+        var_name="Metric",
+        value_name="Value",
+    )
 
-    for file_path in input_files:
-        dataset_name = os.path.splitext(os.path.basename(file_path))[0]
-        metrics = evaluate_json_file(
-            file_path,
-            dataset_name=dataset_name,
-            eval_type="anchor" if "anchored" in dataset_name else "not"       
-        )
-        combined_metrics["evaluations"].append(
-            {
-                "dataset": dataset_name,
-                "metrics": metrics,
-            }
-        )
+    metric_order = ["Afast", "Aslow"]
+    chart4_melted["Metric"] = pd.Categorical(chart4_melted["Metric"], categories=metric_order, ordered=True)
 
-    save_metrics(combined_metrics, output_file)
-    return combined_metrics
+    plt.figure(figsize=(12, 7))
+    sns.barplot(x="Dataset", y="Value", hue="Metric", data=chart4_melted, palette="coolwarm")
+    plt.xlabel("Model", fontsize=14)
+    plt.ylabel("Akurasi (%)", fontsize=14)
+    plt.gca().yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: "{:.0%}".format(y)))
+    plt.grid(axis="y", linestyle="--", alpha=0.7)
+    plt.xticks(rotation=0, ha="center", fontsize=12, fontstyle="normal")
+    plt.yticks(fontsize=12)
+    plt.legend(title="Metrik", fontsize=12, title_fontsize=14)
+    plt.tight_layout()
+    plt.savefig(os.path.join(outdir, "chart4_regular_fast_slow.png"))
+    plt.close()
+
+
+def plot_confusion_matrix(cm: Any, title: str, labels: list[str], output_path: str) -> None:
+    plt.figure(figsize=(6, 5))
+    sns.heatmap(cm[::-1], annot=True, fmt="d", cmap="Blues", xticklabels=labels, yticklabels=labels[::-1])
+    plt.title(title)
+    plt.xlabel("Predicted Slow Label")
+    plt.ylabel("True Valence")
+    plt.tight_layout()
+    plt.savefig(output_path)
+    plt.close()
+
+
+def get_slow_label_col_for_analysis(df_type: str) -> str:
+    if df_type == "anchor":
+        return "llm_slow_thinking_label_anchored"
+    return "llm_slow_thinking_label"
+
+
+def build_confusion_matrices(parsed_dfs: Dict[str, pd.DataFrame], outdir: str) -> None:
+    possible_labels_ordered = ["Either", "Opposes", "Supports"]
+
+    for dataset_name, current_df in parsed_dfs.items():
+        df_type = "anchor" if "Anchor" in dataset_name else "not"
+        slow_label_col = get_slow_label_col_for_analysis(df_type)
+
+        if slow_label_col not in current_df.columns:
+            continue
+
+        overthinking_df = current_df[(current_df["fast_correct"] == 1) & (current_df["slow_correct"] == 0)].copy()
+        if not overthinking_df.empty:
+            true_labels = overthinking_df["valence"][overthinking_df["valence"] != "N/A"].tolist()
+            pred_labels = overthinking_df[slow_label_col][overthinking_df[slow_label_col] != "N/A"].tolist()
+            if true_labels and pred_labels:
+                cm_over = confusion_matrix(true_labels, pred_labels, labels=possible_labels_ordered)
+                plot_confusion_matrix(
+                    cm_over,
+                    f"Overthinking Cases: {dataset_name}",
+                    possible_labels_ordered,
+                    os.path.join(outdir, f"cm_overthinking_{dataset_name.replace(' ', '_')}.png"),
+                )
+
+        true_all = current_df["valence"][current_df["valence"] != "N/A"].tolist()
+        pred_all = current_df[slow_label_col][current_df[slow_label_col] != "N/A"].tolist()
+        if true_all and pred_all:
+            cm_all = confusion_matrix(true_all, pred_all, labels=possible_labels_ordered)
+            plot_confusion_matrix(
+                cm_all,
+                f"All Cases: {dataset_name}",
+                possible_labels_ordered,
+                os.path.join(outdir, f"cm_all_{dataset_name.replace(' ', '_')}.png"),
+            )
+
+
+def plot_forced_vs_regular_accuracy(results_df: pd.DataFrame, outdir: str) -> None:
+    datasets = ["Qwen1.5B", "Qwen3B", "Qwen7B", "Qwen1.5B Forced", "Qwen3B Forced", "Qwen7B Forced"]
+
+    fast_df = results_df[results_df["Dataset"].isin(datasets)].copy()
+    fast_df["Fast Accuracy"] = fast_df["Fast Accuracy"].apply(pct_str_to_float)
+    fast_df["Type"] = fast_df["Dataset"].apply(lambda x: "Forced" if "Forced" in x else "Regular")
+    fast_df["Model"] = fast_df["Dataset"].apply(lambda x: x.replace(" Forced", ""))
+
+    plt.figure(figsize=(12, 7))
+    sns.barplot(x="Model", y="Fast Accuracy", hue="Type", data=fast_df, palette="Blues", hue_order=["Regular", "Forced"])
+    plt.xlabel("Model", fontsize=14)
+    plt.ylabel("Akurasi (%)", fontsize=14)
+    plt.title("Perbandingan Akurasi Fast: Reguler vs. Forced", fontsize=16)
+    plt.gca().yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: "{:.0%}".format(y)))
+    plt.grid(axis="y", linestyle="--", alpha=0.7)
+    plt.xticks(fontsize=12)
+    plt.yticks(fontsize=12)
+    plt.legend(title="Tipe Eksperimen", fontsize=12, title_fontsize=14, loc="lower right")
+    plt.tight_layout()
+    plt.savefig(os.path.join(outdir, "chart_fast_accuracy_regular_vs_forced.png"))
+    plt.close()
+
+    slow_df = results_df[results_df["Dataset"].isin(datasets)].copy()
+    slow_df["Slow Accuracy"] = slow_df["Slow Accuracy"].apply(pct_str_to_float)
+    slow_df["Type"] = slow_df["Dataset"].apply(lambda x: "Forced" if "Forced" in x else "Regular")
+    slow_df["Model"] = slow_df["Dataset"].apply(lambda x: x.replace(" Forced", ""))
+
+    plt.figure(figsize=(12, 7))
+    sns.barplot(x="Model", y="Slow Accuracy", hue="Type", data=slow_df, palette="Oranges", hue_order=["Regular", "Forced"])
+    plt.xlabel("Model", fontsize=14)
+    plt.ylabel("Akurasi (%)", fontsize=14)
+    plt.title("Perbandingan Akurasi Slow: Reguler vs. Forced", fontsize=16)
+    plt.gca().yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: "{:.0%}".format(y)))
+    plt.grid(axis="y", linestyle="--", alpha=0.7)
+    plt.xticks(fontsize=12)
+    plt.yticks(fontsize=12)
+    plt.legend(title="Tipe Eksperimen", fontsize=12, title_fontsize=14, loc="lower right")
+    plt.tight_layout()
+    plt.savefig(os.path.join(outdir, "chart_slow_accuracy_regular_vs_forced.png"))
+    plt.close()
+
+
+def analyze_easy_hard_vrd(parsed_dfs: Dict[str, pd.DataFrame], outdir: str) -> None:
+    columns_to_keep = ["id", "situation", "vrd", "valence", "fast_correct", "slow_correct", "text"]
+    regular_datasets = ["Qwen1.5B", "Qwen3B", "Qwen7B"]
+
+    all_models_df_list = []
+    for dataset_name in regular_datasets:
+        if dataset_name in parsed_dfs:
+            all_models_df_list.append(parsed_dfs[dataset_name][columns_to_keep].assign(Model=dataset_name))
+
+    if not all_models_df_list:
+        return
+
+    combined_df = pd.concat(all_models_df_list, ignore_index=True)
+    combined_df["is_easy"] = ((combined_df["fast_correct"] == 1) & (combined_df["slow_correct"] == 1)).astype(int)
+    combined_df["is_hard"] = ((combined_df["fast_correct"] == 0) & (combined_df["slow_correct"] == 0)).astype(int)
+
+    performance = combined_df.groupby(["situation", "vrd", "text"]).agg(
+        total_datapoints=("id", "size"),
+        easy_count=("is_easy", "sum"),
+        hard_count=("is_hard", "sum"),
+    ).reset_index()
+
+    performance["easy_rate"] = performance["easy_count"] / performance["total_datapoints"]
+    performance["hard_rate"] = performance["hard_count"] / performance["total_datapoints"]
+
+    easiest = performance.sort_values(by=["easy_rate", "total_datapoints"], ascending=[False, False]).head(20)
+    hardest = performance.sort_values(by=["hard_rate", "total_datapoints"], ascending=[False, False]).head(10)
+
+    easiest.to_csv(os.path.join(outdir, "easy_vrd_top20.csv"), index=False)
+    hardest.to_csv(os.path.join(outdir, "hard_vrd_top10.csv"), index=False)
+
+
+def main() -> None:
+    outdir = "data/output/analysis"
+    os.makedirs(outdir, exist_ok=True)
+
+    metrics_path = "data/output/combined_evaluation_metrics.json"
+    build_combined_metrics(INPUT_SPECS, metrics_path)
+
+    results_df = load_metrics_df(metrics_path)
+    parsed_dfs = load_and_parse_raw_results(INPUT_SPECS)
+
+    plot_chart1_overthinking_correction(results_df, outdir)
+    plot_chart2_anchor_comparison(results_df, outdir)
+    plot_chart3_capability_changes(results_df, outdir)
+    plot_chart4_regular_fast_slow(results_df, outdir)
+    build_confusion_matrices(parsed_dfs, outdir)
+    plot_forced_vs_regular_accuracy(results_df, outdir)
+    analyze_easy_hard_vrd(parsed_dfs, outdir)
 
 
 if __name__ == "__main__":
