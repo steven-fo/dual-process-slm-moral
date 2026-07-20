@@ -37,7 +37,6 @@ for MODEL in "${MODELS[@]}"; do
             --data_file "${INPUT_PATH}" \
             --prompt_file "${PROMPT_FILE}" \
             --experiment "${EXPERIMENT}" \
-            --size "${SIZE}" \
             --output_path "${OUTPUT_PATH}"
 
         echo "Completed processing ${MODEL_SHORT} (${EXPERIMENT})"
